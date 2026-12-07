@@ -17,6 +17,39 @@ the default dynamic scheduling, consecutive requests from one episode may run
 on different model workers. Fixed scheduling is also available when supported
 and configured on both sides.
 
+To overlap prediction with the last four actions of each 20-action chunk:
+
+```python
+themis['evaluation'].update(
+    execute_horizon=20,
+    async_prefetch_actions=4,
+    async_blend_steps=4,  # Optional crossfade for absolute continuous targets.
+    async_discrete_indices=[6, 13],  # Example: dual-arm gripper dimensions.
+)
+```
+
+The next request uses the observation after action 16. Actions 17–20 continue
+executing, then the runner drops the four expired predicted targets. This
+requires one prediction row per execution step and a prediction horizon of at
+least 28 rows with the four-step blend, or 24 without blending. Blending
+defaults to zero and excludes the configured discrete dimensions; validate the
+action layout and task behavior before enabling it.
+
+Prefetch defaults to disabled. Clients opt in with `supports_async_prefetch`;
+history-enabled and stateful planner policies are excluded. One owner thread
+serializes setup, reset, observe, prediction and close, preserving socket
+ownership and observation snapshots. At most one prediction is outstanding
+per slot. Finalization publishes results without waiting for unused requests;
+cleanup runs after all slots finish, before reset and outside episode timing.
+Issued discarded requests count in `model_calls`; published metadata marks
+uncollected results as pending. Cleanup errors are logged separately and never
+revoke completed results. Known policy stops and errors stop queued targets.
+Watchdog exceptions reach the worker supervisor
+without waiting for stalled inference; normal close requires finite request
+timeouts. Enabled settings and discarded predictions are recorded, and resume
+rejects setting changes. This feature adds execution overlap, not model-side
+RTC guidance or an ALOHA/background-UI adapter.
+
 ## Installation
 
 For development, install only the core package and ZMQ runtime:

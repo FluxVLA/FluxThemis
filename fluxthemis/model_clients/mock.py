@@ -14,6 +14,8 @@ from .base import BasePolicyClient
 class MockPolicyClient(BasePolicyClient):
     """Deterministic action source used by the smoke configuration."""
 
+    supports_async_prefetch = True
+
     def __init__(self,
                  action_dim: int = 7,
                  chunk_size: int = 4,

@@ -14,6 +14,9 @@ class BasePolicyClient(ABC):
     actions must already be in environment units.
     """
 
+    # Opt in only when intermediate observations can safely start a request.
+    supports_async_prefetch = False
+
     def setup(self) -> None:
         """Allocate model or network resources."""
 

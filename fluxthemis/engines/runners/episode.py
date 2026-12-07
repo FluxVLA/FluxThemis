@@ -18,12 +18,14 @@ import numpy as np
 from fluxthemis.environments.base import (BaseEnvironment,
                                           EnvironmentResetRequest)
 from fluxthemis.model_clients.base import BasePolicyClient
+from fluxthemis.model_clients.prefetch import PrefetchPolicyClient
 from fluxthemis.structures import (ActionChunk, CaseRejection,
                                    EnvironmentReset, EpisodeInterruption,
                                    EpisodeResult, PolicyStop, StepResult,
                                    TaskSpec)
 
 from .assignment import EpisodeAssignment, ExecutionPolicy
+from .chunk_alignment import align_action_chunk, validate_prefetch_options
 from .video import EpisodeVideoRecorder
 
 
@@ -176,8 +178,90 @@ class _EpisodeState:
     score: float | None = None
     termination_reason: str | None = None
     result: EpisodeResult | None = None
+    async_prefetch_actions: int = 0
+    async_blend_steps: int = 0
+    async_discrete_indices: tuple[int, ...] = ()
+    prefetch_observation_step: int | None = None
+    previous_tail: np.ndarray | None = None
+    discarded_prediction_metadata: dict | None = None
+
+    def _record_prediction(self,
+                           chunk,
+                           observation_step: int,
+                           skipped_actions: int,
+                           *,
+                           discarded=False) -> None:
+        if chunk is not None and not isinstance(chunk.metadata, Mapping):
+            raise TypeError('ActionChunk.metadata must be a mapping')
+        metadata = {} if chunk is None else dict(chunk.metadata)
+        if self.async_prefetch_actions:
+            metadata['action_prefetch'] = dict(
+                observation_step=observation_step,
+                skipped_actions=skipped_actions,
+                discarded=discarded)
+            if chunk is None:
+                metadata['action_prefetch']['pending'] = True
+        if self.discarded_prediction_metadata is None:
+            self.prediction_metadata.append(metadata)
+            self.model_calls += 1
+        else:
+            self.discarded_prediction_metadata.clear()
+            self.discarded_prediction_metadata.update(metadata)
+
+    def _record_cleanup_error(self, error: Exception) -> None:
+        detail = dict(type=type(error).__name__, message=str(error))
+        self.info.setdefault('action_prefetch_cleanup_errors',
+                             []).append(detail)
+        if self.discarded_prediction_metadata is not None:
+            self.discarded_prediction_metadata['action_prefetch'].update(
+                pending=False, error=detail)
+        print(
+            f'[FluxThemis] episode {self.job.episode_id} '
+            f'prefetch cleanup error: {detail}',
+            flush=True)
+
+    def discard_prefetch(self, *, wait: bool = True) -> None:
+        if not self.async_prefetch_actions:
+            return
+        client = self.policy_client
+        if not wait:
+            if client.prediction_pending:
+                # Count the issued request without waiting to publish results.
+                self._record_prediction(
+                    None,
+                    self.prefetch_observation_step,
+                    self.steps - self.prefetch_observation_step,
+                    discarded=True)
+                self.discarded_prediction_metadata = self.prediction_metadata[
+                    -1]
+            return
+        try:
+            if client.prediction_pending:
+                chunk = client.take_prediction()
+                if not isinstance(chunk, (ActionChunk, PolicyStop)):
+                    raise TypeError(
+                        'Discarded prediction returned an invalid type')
+                self._record_prediction(
+                    chunk,
+                    self.prefetch_observation_step,
+                    self.steps - self.prefetch_observation_step,
+                    discarded=True)
+        except Exception as error:
+            self._record_cleanup_error(error)
+        finally:
+            if not client.prediction_pending:
+                self.prefetch_observation_step = None
+                self.discarded_prediction_metadata = None
+        try:
+            client.flush_observations()
+        except Exception as error:
+            self._record_cleanup_error(error)
 
     def next_action(self, execute_horizon: int | None) -> np.ndarray | None:
+        if self.async_prefetch_actions:
+            # Propagate errors and policy stops before using queued targets.
+            if isinstance(self.policy_client.peek_prediction(), PolicyStop):
+                self.actions.clear()
         if not self.actions:
             context = build_context(
                 self.job.task,
@@ -187,11 +271,19 @@ class _EpisodeState:
                 self.job.episode_id,
                 self.observation,
                 executed_steps=self.steps)
-            chunk = self.policy_client.predict_action(self.observation,
-                                                      context)
+            observation_step = self.steps
+            if (self.async_prefetch_actions
+                    and self.policy_client.prediction_pending):
+                observation_step = self.prefetch_observation_step
+                chunk = self.policy_client.take_prediction()
+                self.prefetch_observation_step = None
+            else:
+                chunk = self.policy_client.predict_action(
+                    self.observation, context)
+            skipped_actions = self.steps - observation_step
             if isinstance(chunk, PolicyStop):
-                self.model_calls += 1
-                self.prediction_metadata.append(dict(chunk.metadata))
+                self._record_prediction(chunk, observation_step,
+                                        skipped_actions)
                 self.info['policy_stop'] = dict(
                     status=chunk.status, reason=chunk.reason)
                 self.termination_reason = f'policy_{chunk.status}'
@@ -206,14 +298,25 @@ class _EpisodeState:
                     flush=True)
                 return None
             actions = validate_action_chunk(chunk)
-            if not isinstance(chunk.metadata, Mapping):
-                raise TypeError('ActionChunk.metadata must be a mapping')
-            self.prediction_metadata.append(dict(chunk.metadata))
-            self.model_calls += 1
+            if self.async_prefetch_actions:
+                required_rows = (
+                    execute_horizon + self.async_prefetch_actions +
+                    self.async_blend_steps)
+                if len(actions) < required_rows:
+                    raise ValueError(
+                        'Prediction horizon must cover the '
+                        'execution, prefetch and blending horizons')
+                actions = align_action_chunk(actions, skipped_actions,
+                                             self.previous_tail,
+                                             self.async_blend_steps,
+                                             self.async_discrete_indices)
+            self._record_prediction(chunk, observation_step, skipped_actions)
             horizon = (
                 len(actions) if execute_horizon is None else min(
                     len(actions), execute_horizon))
             self.actions.extend(action.copy() for action in actions[:horizon])
+            if self.async_prefetch_actions:
+                self.previous_tail = actions[horizon:].copy()
         return self.actions.popleft()
 
     def advance(self, transition: StepResult, max_episode_steps: int,
@@ -223,7 +326,8 @@ class _EpisodeState:
         if not isinstance(transition.info, Mapping):
             raise TypeError('StepResult.info must be a mapping')
         self.observation = transition.observation
-        self.policy_client.observe(self.observation)
+        if not self.async_prefetch_actions:
+            self.policy_client.observe(self.observation)
         self.episode_return += float(transition.reward)
         self.steps += 1
         self.info = dict(transition.info)
@@ -245,8 +349,25 @@ class _EpisodeState:
             self.termination_reason = 'truncated'
         elif self.steps >= max_episode_steps:
             self.termination_reason = 'max_steps'
+        if self.async_prefetch_actions:
+            self.policy_client.observe(
+                self.observation, terminal=self.termination_reason is not None)
+        if (self.async_prefetch_actions and self.termination_reason is None
+                and len(self.actions) == self.async_prefetch_actions
+                and self.steps + len(self.actions) < max_episode_steps
+                and not self.policy_client.prediction_pending):
+            context = build_context(
+                self.job.task,
+                self.job.episode_index,
+                self.job.policy_seed,
+                self.info,
+                self.job.episode_id,
+                self.observation,
+                executed_steps=self.steps)
+            self.policy_client.submit_prediction(self.observation, context)
+            self.prefetch_observation_step = self.steps
 
-    def finish(self) -> EpisodeResult:
+    def finish(self, finished_at: float | None = None) -> EpisodeResult:
         self.result = EpisodeResult(
             task_id=self.job.task.task_id,
             episode_index=self.job.episode_index,
@@ -256,7 +377,8 @@ class _EpisodeState:
             success=self.success,
             episode_return=self.episode_return,
             steps=self.steps,
-            duration_s=time.perf_counter() - self.started,
+            duration_s=(time.perf_counter() if finished_at is None else
+                        finished_at) - self.started,
             termination_reason=self.termination_reason,
             model_calls=self.model_calls,
             score=self.score,
@@ -284,6 +406,9 @@ def execute_assignment(
         *,
         on_episode_interrupted: (Callable[[EpisodeJob, str, Mapping[str, Any]],
                                           None] | None) = None,
+        async_prefetch_actions: int = 0,
+        async_blend_steps: int = 0,
+        async_discrete_indices: Sequence[int] = (),
         execution_policy: ExecutionPolicy) -> list[EpisodeResult | None]:
     """Advance one assignment with independent per-slot episode state.
 
@@ -299,6 +424,14 @@ def execute_assignment(
                                  and execute_horizon < 1):
         raise ValueError(
             'Episode steps and execution horizon must be positive')
+    prefetch, blend, indices = validate_prefetch_options(
+        execute_horizon, async_prefetch_actions, async_blend_steps,
+        async_discrete_indices)
+    if prefetch and not all(
+            isinstance(client, PrefetchPolicyClient)
+            for client in policy_clients):
+        raise TypeError('PrefetchPolicyClient must wrap clients before setup '
+                        'when asynchronous prefetch is enabled')
     jobs = assignment.jobs
     requests = [
         EnvironmentResetRequest(job.task, job.episode_index,
@@ -309,6 +442,12 @@ def execute_assignment(
     states: list[_EpisodeState | None] = [None] * execution_policy.capacity
     recorders: list[EpisodeVideoRecorder
                     | None] = [None] * execution_policy.capacity
+    deferred_cleanup: list[_EpisodeState] = []
+
+    def defer_cleanup(state: _EpisodeState) -> None:
+        if prefetch:
+            state.discard_prefetch(wait=False)
+            deferred_cleanup.append(state)
 
     def discard_episode(slot: int, job: EpisodeJob, phase: str,
                         result: CaseRejection | EpisodeInterruption) -> None:
@@ -324,6 +463,8 @@ def execute_assignment(
             recorders[slot] = None
         environment.finalize_episode(
             slot, success=False, termination_reason=reason)
+        if states[slot] is not None:
+            defer_cleanup(states[slot])
         states[slot] = None
         if callback is not None:
             callback(job, phase=phase, info=result.info)
@@ -347,7 +488,10 @@ def execute_assignment(
                 elif not isinstance(existing, (list, tuple)):
                     raise TypeError('video_paths must be a sequence of paths')
                 state.info['video_paths'] = [*existing, *paths]
-        result = state.finish()
+        # Publish completed results before draining unused GPU work.
+        finished_at = time.perf_counter() if prefetch else None
+        defer_cleanup(state)
+        result = state.finish(finished_at)
         if on_episode_finished is not None:
             on_episode_finished(state.job, result)
 
@@ -374,8 +518,14 @@ def execute_assignment(
             client.set_episode_id(job.episode_id)
             if on_episode_started is not None:
                 on_episode_started(job)
-            states[slot] = _EpisodeState(job, client, reset.observation,
-                                         dict(reset.info))
+            states[slot] = _EpisodeState(
+                job,
+                client,
+                reset.observation,
+                dict(reset.info),
+                async_prefetch_actions=prefetch,
+                async_blend_steps=blend,
+                async_discrete_indices=indices)
             if save_videos and not environment.supports_native_video_recording:
                 if video_dir is None:
                     raise ValueError(
@@ -422,6 +572,8 @@ def execute_assignment(
                     recorder.capture(environment, slot)
                 if state.termination_reason is not None:
                     finish_episode(slot, state)
+        for state in deferred_cleanup:
+            state.discard_prefetch()
     except BaseException:
         for recorder in recorders:
             if recorder is not None:
