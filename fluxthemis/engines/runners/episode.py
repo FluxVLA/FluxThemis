@@ -546,6 +546,22 @@ def execute_assignment(
                     finish_episode(slot, state)
                 else:
                     actions[slot] = action
+            if prefetch:
+                # A peer's prediction wait or finalization may reveal errors
+                # or policy stops after another slot has prepared its action.
+                while True:
+                    stopped = False
+                    for slot, action in enumerate(actions):
+                        if action is None:
+                            continue
+                        state = states[slot]
+                        if isinstance(state.policy_client.peek_prediction(),
+                                      PolicyStop):
+                            actions[slot] = state.next_action(execute_horizon)
+                            finish_episode(slot, state)
+                            stopped = True
+                    if not stopped:
+                        break
             if not any(action is not None for action in actions):
                 continue
             transitions = environment.step_batch(actions)

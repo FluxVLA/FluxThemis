@@ -12,6 +12,13 @@ from fluxthemis.structures import ActionChunk, PolicyStop, TaskSpec
 from .base import BasePolicyClient
 
 
+def _snapshot_observation(observation: Any) -> Any:
+    # Resolve lazy mappings on the controller without copying their owners.
+    if isinstance(observation, Mapping):
+        observation = dict(observation)
+    return copy.deepcopy(observation)
+
+
 class PrefetchPolicyClient(BasePolicyClient):
     """One controller, one owner thread, at most one pending prediction.
 
@@ -63,23 +70,41 @@ class PrefetchPolicyClient(BasePolicyClient):
         # A terminal step no longer needs the pending prediction's outcome.
         if not terminal:
             self.check_errors()
-        self._observations.append(
-            self._submit(self._client.observe, copy.deepcopy(observation)))
+        try:
+            snapshot = _snapshot_observation(observation)
+        except Exception as error:
+            if not terminal or self._closed:
+                raise
+            # Preserve a finished episode and report unused snapshot errors
+            # through the same ordered cleanup path as observe failures.
+            future = Future()
+            future.set_exception(error)
+        else:
+            future = self._submit(self._client.observe, snapshot)
+        self._observations.append(future)
 
     def check_errors(self) -> None:
         while self._observations and self._observations[0].done():
-            self._observations.popleft().result()
+            observation = self._observations[0]
+            try:
+                observation.result()
+            except Exception:
+                self._observations.popleft()
+                raise
+            self._observations.popleft()
         if self.prediction_done:
             self._prediction.result()
 
     def flush_observations(self) -> None:
         error = None
         while self._observations:
+            observation = self._observations[0]
             try:
-                self._observations.popleft().result()
+                observation.result()
             except Exception as exc:
                 if error is None:
                     error = exc
+            self._observations.popleft()
         if error is not None:
             raise error
 
@@ -89,7 +114,7 @@ class PrefetchPolicyClient(BasePolicyClient):
         if self.prediction_pending:
             raise RuntimeError('Only one prediction may be prefetched')
         self._prediction = self._submit(self._client.predict_action,
-                                        copy.deepcopy(observation),
+                                        _snapshot_observation(observation),
                                         copy.deepcopy(context))
 
     def peek_prediction(self) -> ActionChunk | PolicyStop | None:
@@ -101,10 +126,14 @@ class PrefetchPolicyClient(BasePolicyClient):
             raise RuntimeError('No prefetched prediction is available')
         prediction = self._prediction
         try:
-            return prediction.result()
-        finally:
-            if prediction.done():
-                self._prediction = None
+            chunk = prediction.result()
+        except Exception:
+            self._prediction = None
+            raise
+        self._prediction = None
+        # An ordered observe task may have failed while we were waiting.
+        self.check_errors()
+        return chunk
 
     def predict_action(self, observation: Any,
                        context: Mapping[str, Any]) -> ActionChunk | PolicyStop:
@@ -120,6 +149,7 @@ class PrefetchPolicyClient(BasePolicyClient):
             self._submit(self._client.close).result()
         finally:
             self._closed = True
-            self._executor.shutdown(wait=True, cancel_futures=True)
+            # An interrupted wait must not cancel the queued client.close.
+            self._executor.shutdown(wait=True)
             self._prediction = None
             self._observations.clear()

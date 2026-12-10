@@ -2,6 +2,7 @@
 
 import importlib
 import sys
+import threading
 import weakref
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,6 +19,7 @@ from fluxthemis.environments import (EnvironmentResetRequest,
                                      RoboTwinEnvironment)
 from fluxthemis.environments.sim.robotwin import CAMERA_KEYS, SEED_BLOCK
 from fluxthemis.model_clients.mock import MockPolicyClient
+from fluxthemis.model_clients.prefetch import PrefetchPolicyClient
 from fluxthemis.structures import CaseRejection, TaskSpec
 
 FAKE_TASK = '''
@@ -481,6 +483,100 @@ def test_episode_observes_only_at_chunk_boundaries(runtime, monkeypatch,
         video_dir=tmp_path)[0]
     assert result.steps == 12 and result.model_calls == 2
     assert runtime._env.obs_calls == 2
+
+
+@pytest.mark.parametrize('prefetch', [0, 2])
+def test_episode_prefetch_materializes_robotwin_on_control_thread(
+        runtime, monkeypatch, prefetch):
+    runtime.setup()
+    base = importlib.import_module('envs._base_task').FakeBaseTask
+    base.success_at, base.limit = 8, 20
+    control_thread = threading.get_ident()
+    materialization_threads = []
+    materialize = runtime._observation
+
+    def read_observation():
+        materialization_threads.append(threading.get_ident())
+        return materialize()
+
+    monkeypatch.setattr(runtime, '_observation', read_observation)
+
+    class Policy(MockPolicyClient):
+
+        def predict_action(self, observation, context):
+            if prefetch:
+                assert isinstance(observation, dict)
+            for key in (*CAMERA_KEYS, 'qpos', 'states'):
+                assert isinstance(observation[key], np.ndarray)
+            return super().predict_action(observation, context)
+
+        def observe(self, observation):
+            if prefetch:
+                assert isinstance(observation, dict)
+
+    policy = Policy(action_dim=14, chunk_size=12)
+    client = PrefetchPolicyClient(policy) if prefetch else policy
+    client.setup()
+    try:
+        job = build_episode_jobs(runtime.tasks()[:1], 1, 7, 'test')[0]
+        result = execute_assignment(
+            runtime, [client],
+            EpisodeAssignment([job]),
+            20,
+            6,
+            True,
+            async_prefetch_actions=prefetch,
+            execution_policy=ExecutionPolicy.from_environment(runtime))[0]
+        assert result.success and result.steps == 8
+        assert result.model_calls == 2
+        assert materialization_threads
+        assert set(materialization_threads) == {control_thread}
+    finally:
+        client.close()
+
+
+@pytest.mark.parametrize('method', ['observe', 'prediction'])
+def test_prefetch_snapshots_lazy_robotwin_values(runtime, method):
+    runtime.setup()
+    observation = reset(runtime).observation
+    original = runtime._observation()['cam_high']
+    expected = original.copy()
+    started, released = threading.Event(), threading.Event()
+    snapshots = []
+
+    class Policy(MockPolicyClient):
+
+        def snapshot(self, observation):
+            started.set()
+            assert released.wait(3)
+            snapshots.append(observation)
+
+        def observe(self, observation):
+            self.snapshot(observation)
+
+        def predict_action(self, observation, context):
+            self.snapshot(observation)
+            return super().predict_action(observation, context)
+
+    client = PrefetchPolicyClient(Policy(action_dim=14, chunk_size=12))
+    client.setup()
+    try:
+        if method == 'observe':
+            client.observe(observation)
+        else:
+            client.submit_prediction(observation, {})
+        assert started.wait(3)
+        original[:] ^= np.uint8(255)
+        released.set()
+        if method == 'observe':
+            client.flush_observations()
+        else:
+            client.take_prediction()
+        assert isinstance(snapshots[0], dict)
+        np.testing.assert_array_equal(snapshots[0]['cam_high'], expected)
+    finally:
+        released.set()
+        client.close()
 
 
 def test_formal_reset_failure_propagates_and_closes(runtime, monkeypatch):

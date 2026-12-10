@@ -3,7 +3,8 @@
 import queue
 import threading
 import time
-from dataclasses import asdict
+from collections.abc import Mapping
+from dataclasses import asdict, replace
 
 import numpy as np
 import pytest
@@ -357,7 +358,198 @@ def test_snapshots_and_one_prediction_limit():
         client.close()
 
 
-def test_interrupted_wait_keeps_request_guard_until_completion(monkeypatch):
+@pytest.mark.parametrize('stop_at', [7, 9])
+def test_observation_failure_during_prediction_wait_prevents_next_command(
+        monkeypatch, stop_at):
+    observing, released = threading.Event(), threading.Event()
+    completed = []
+
+    def on_finished(job, result):
+        completed.append(result)
+
+    class WaitingObservationPolicy(TimelinePolicy):
+
+        def observe(self, observation):
+            if observation['step'] == 4:
+                observing.set()
+                assert released.wait(3)
+                raise RuntimeError('observation failed during prediction wait')
+            super().observe(observation)
+
+    class WaitingEnvironment(TimelineEnvironment):
+
+        def step(self, action):
+            transition = super().step(action)
+            if self.steps == 6:
+                assert observing.wait(3)
+                prediction = client._prediction
+                result = prediction.result
+
+                def release_during_wait():
+                    monkeypatch.setattr(prediction, 'result', result)
+                    assert not prediction.done()
+                    released.set()
+                    return result()
+
+                monkeypatch.setattr(prediction, 'result', release_during_wait)
+            return transition
+
+    environment = WaitingEnvironment(stop_at=stop_at)
+    client = PrefetchPolicyClient(WaitingObservationPolicy(environment))
+    client.setup()
+    try:
+        with pytest.raises(RuntimeError, match='observation failed'):
+            execute(
+                environment,
+                client,
+                async_prefetch_actions=2,
+                on_episode_finished=on_finished)
+        assert environment.steps == len(environment.commands) == 6
+        assert not completed and not environment.finalized
+        assert not client.prediction_pending
+    finally:
+        released.set()
+        client.close()
+
+
+@pytest.mark.parametrize('stop_at', [7, 9])
+def test_peer_wait_rechecks_errors_before_batch_commands(monkeypatch, stop_at):
+    observing, release_observation, release_prediction = (
+        threading.Event() for _ in range(3))
+    completed = []
+
+    def on_finished(job, result):
+        completed.append(result)
+
+    class FailingObservationPolicy(TimelinePolicy):
+
+        def observe(self, observation):
+            if observation['step'] == 6:
+                observing.set()
+                assert release_observation.wait(3)
+                raise RuntimeError('peer observation failed during wait')
+            super().observe(observation)
+
+    class WaitingPolicy(TimelinePolicy):
+
+        def predict_action(self, observation, context):
+            if observation['step'] == 4:
+                assert release_prediction.wait(3)
+            return super().predict_action(observation, context)
+
+    class WaitingPeer(TimelineEnvironment):
+
+        def step(self, action):
+            transition = super().step(action)
+            if self.steps == 6:
+                prediction = clients[1]._prediction
+                result = prediction.result
+
+                def fail_peer_during_wait():
+                    monkeypatch.setattr(prediction, 'result', result)
+                    assert observing.wait(3)
+                    release_observation.set()
+                    with pytest.raises(RuntimeError, match='peer observation'):
+                        clients[0]._observations[-1].result()
+                    release_prediction.set()
+                    return result()
+
+                monkeypatch.setattr(prediction, 'result',
+                                    fail_peer_during_wait)
+            return transition
+
+    peers = [TimelineEnvironment(stop_at=stop_at), WaitingPeer(stop_at=9)]
+    environment = VectorTimelineEnvironment(peers)
+    clients = [
+        PrefetchPolicyClient(FailingObservationPolicy(peers[0])),
+        PrefetchPolicyClient(WaitingPolicy(peers[1]))
+    ]
+    try:
+        for client in clients:
+            client.setup()
+        jobs = build_episode_jobs(environment.tasks(), 2, 7, 'r')
+        with pytest.raises(RuntimeError, match='peer observation'):
+            execute_assignment(
+                environment,
+                clients,
+                EpisodeAssignment(jobs),
+                14,
+                6,
+                True,
+                async_prefetch_actions=2,
+                execution_policy=ExecutionPolicy.from_environment(environment),
+                on_episode_finished=on_finished)
+        assert all(peer.steps == len(peer.commands) == 6 for peer in peers)
+        assert not completed and all(not peer.finalized for peer in peers)
+    finally:
+        release_observation.set()
+        release_prediction.set()
+        for client in clients:
+            client.close()
+
+
+@pytest.mark.parametrize('capacity', [2, 3])
+def test_peer_finalization_rechecks_policy_stops_before_batch_commands(
+        capacity):
+    released = [threading.Event() for _ in range(capacity)]
+    released[-1].set()
+
+    class StopPolicy(TimelinePolicy):
+
+        def predict_action(self, observation, context):
+            if observation['step'] == 4:
+                assert released[peers.index(self.environment)].wait(3)
+                return PolicyStop(status='cancelled', reason='test stop')
+            return super().predict_action(observation, context)
+
+    class FinishingPeer(TimelineEnvironment):
+
+        def finalize_episode(self, slot, **kwargs):
+            index = peers.index(self)
+            if index:
+                released[index - 1].set()
+                assert isinstance(clients[index - 1]._prediction.result(),
+                                  PolicyStop)
+            return super().finalize_episode(slot, **kwargs)
+
+    class ReadyStopClient(PrefetchPolicyClient):
+
+        def peek_prediction(self):
+            if peers[-1].steps == 4 and self.prediction_pending:
+                self._prediction.result()
+            return super().peek_prediction()
+
+    peers = [FinishingPeer() for _ in range(capacity)]
+    environment = VectorTimelineEnvironment(peers)
+    clients = [PrefetchPolicyClient(StopPolicy(peer)) for peer in peers[:-1]]
+    clients.append(ReadyStopClient(StopPolicy(peers[-1])))
+    try:
+        for client in clients:
+            client.setup()
+        jobs = build_episode_jobs(environment.tasks(), capacity, 7, 'r')
+        results = execute_assignment(
+            environment,
+            clients,
+            EpisodeAssignment(jobs),
+            14,
+            6,
+            True,
+            async_prefetch_actions=2,
+            execution_policy=ExecutionPolicy.from_environment(environment))
+        assert all(peer.steps == len(peer.commands) == 4 for peer in peers)
+        assert all(result.steps == 4 for result in results)
+        assert all(result.termination_reason == 'policy_cancelled'
+                   for result in results)
+    finally:
+        for event in released:
+            event.set()
+        for client in clients:
+            client.close()
+
+
+@pytest.mark.parametrize('complete_during_interrupt', [False, True])
+def test_interrupted_wait_keeps_request_guard_until_completion(
+        monkeypatch, complete_during_interrupt):
     started, released = threading.Event(), threading.Event()
 
     class BlockedPolicy(MockPolicyClient):
@@ -377,12 +569,16 @@ def test_interrupted_wait_keeps_request_guard_until_completion(monkeypatch):
 
         def interrupt_once():
             monkeypatch.setattr(prediction, 'result', original_result)
+            if complete_during_interrupt:
+                released.set()
+                original_result()
             raise KeyboardInterrupt
 
         monkeypatch.setattr(prediction, 'result', interrupt_once)
         with pytest.raises(KeyboardInterrupt):
             client.take_prediction()
-        assert client.prediction_pending and not prediction.done()
+        assert client.prediction_pending
+        assert prediction.done() is complete_during_interrupt
         with pytest.raises(RuntimeError, match='Only one'):
             client.submit_prediction({}, {})
         with pytest.raises(RuntimeError, match='before reset'):
@@ -393,6 +589,181 @@ def test_interrupted_wait_keeps_request_guard_until_completion(monkeypatch):
         client.reset(TaskSpec('a'), 1, 0)
     finally:
         released.set()
+        client.close()
+
+
+def test_interrupted_close_still_closes_client_on_owner_thread(monkeypatch):
+    started, released, closed = (threading.Event() for _ in range(3))
+    owner_threads = []
+
+    class Policy(MockPolicyClient):
+
+        def predict_action(self, observation, context):
+            owner_threads.append(threading.get_ident())
+            started.set()
+            assert released.wait(3)
+            return super().predict_action(observation, context)
+
+        def close(self):
+            owner_threads.append(threading.get_ident())
+            closed.set()
+
+    policy = Policy(action_dim=1)
+    client = PrefetchPolicyClient(policy)
+    client.setup()
+    submit = client._submit
+    shutdown = client._executor.shutdown
+
+    def interrupt_close(method, *args):
+        future = submit(method, *args)
+        if method == policy.close:
+
+            def interrupt():
+                raise KeyboardInterrupt
+
+            monkeypatch.setattr(future, 'result', interrupt)
+        return future
+
+    def release_on_shutdown(*, wait=True, cancel_futures=False):
+        shutdown(wait=False, cancel_futures=cancel_futures)
+        released.set()
+        shutdown(wait=wait, cancel_futures=cancel_futures)
+
+    try:
+        client.submit_prediction({}, {})
+        assert started.wait(3)
+        monkeypatch.setattr(client, '_submit', interrupt_close)
+        monkeypatch.setattr(client._executor, 'shutdown', release_on_shutdown)
+        with pytest.raises(KeyboardInterrupt):
+            client.close()
+        assert closed.is_set()
+        assert len(owner_threads) == 2 and len(set(owner_threads)) == 1
+        assert owner_threads[0] != threading.get_ident()
+        assert not client.prediction_pending
+        client.close()
+    finally:
+        released.set()
+        client.close()
+
+
+@pytest.mark.parametrize(
+    ('method', 'complete_during_interrupt'), [('flush_observations', False),
+                                              ('flush_observations', True),
+                                              ('check_errors', True)])
+def test_interrupted_observation_flush_retains_errors_before_reset(
+        monkeypatch, method, complete_during_interrupt):
+    started, released = threading.Event(), threading.Event()
+    resets = []
+
+    class Policy(MockPolicyClient):
+
+        def reset(self, task, episode_index, policy_seed):
+            resets.append(episode_index)
+            super().reset(task, episode_index, policy_seed)
+
+        def observe(self, observation):
+            started.set()
+            assert released.wait(3)
+            raise RuntimeError('observation failed before reset')
+
+    client = PrefetchPolicyClient(Policy())
+    client.setup()
+    client.reset(TaskSpec('a'), 0, 7)
+    try:
+        client.observe({})
+        assert started.wait(3)
+        future = client._observations[0]
+        result = future.result
+        if method == 'check_errors':
+            released.set()
+            with pytest.raises(RuntimeError, match='observation failed'):
+                result()
+
+        def interrupt_once():
+            monkeypatch.setattr(future, 'result', result)
+            if complete_during_interrupt:
+                released.set()
+                with pytest.raises(RuntimeError, match='observation failed'):
+                    result()
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(future, 'result', interrupt_once)
+        with pytest.raises(KeyboardInterrupt):
+            getattr(client, method)()
+        assert list(client._observations) == [future]
+        assert future.done() is complete_during_interrupt
+        released.set()
+        with pytest.raises(RuntimeError, match='observation failed'):
+            client.reset(TaskSpec('a'), 1, 7)
+        assert resets == [0]
+        client.reset(TaskSpec('a'), 2, 7)
+        assert resets == [0, 2]
+    finally:
+        released.set()
+        client.close()
+
+
+@pytest.mark.parametrize('outcome', ['active', 'success', 'failure'])
+def test_snapshot_failure_respects_terminal_outcome(outcome):
+    published = []
+    terminal = outcome != 'active'
+    successful = outcome == 'success'
+
+    class UnavailableObservation(Mapping):
+
+        def __iter__(self):
+            return iter(('step', ))
+
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, key):
+            raise RuntimeError('observation snapshot unavailable')
+
+    class Environment(TimelineEnvironment):
+
+        def step(self, action):
+            transition = super().step(action)
+            if self.steps == 5:
+                return replace(
+                    transition,
+                    observation=UnavailableObservation(),
+                    success=successful,
+                    terminated=terminal)
+            return transition
+
+    environment = Environment(stop_at=5 if terminal else 9)
+    environment.await_overlap = True
+    client = PrefetchPolicyClient(TimelinePolicy(environment, block=True))
+    client.setup()
+
+    def run():
+        return execute(
+            environment,
+            client,
+            async_prefetch_actions=2,
+            on_episode_finished=lambda job, result: published.append(
+                asdict(result)))
+
+    try:
+        if terminal:
+            result = run()
+            assert result.success is successful and result.steps == 5
+            assert published[0]['success'] is successful
+            assert 'action_prefetch_cleanup_errors' not in published[0]['info']
+            assert result.info['action_prefetch_cleanup_errors'][0] == dict(
+                type='RuntimeError',
+                message='observation snapshot unavailable')
+            reason = 'success' if successful else 'terminated'
+            assert environment.finalized == [(5, successful, reason)]
+            assert not client.prediction_pending
+        else:
+            with pytest.raises(RuntimeError, match='snapshot unavailable'):
+                run()
+            assert environment.steps == 5 and not published
+            assert not environment.finalized
+    finally:
+        environment.release_model.set()
         client.close()
 
 
