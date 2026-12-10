@@ -67,6 +67,8 @@ def evaluation_settings(cfg):
     evaluation.setdefault('task_ids', None)
     evaluation['environment'].pop('robodojo_root', None)
     evaluation['environment'].pop('robotwin_root', None)
+    if evaluation['environment'].get('type') == 'HandsOnEnvironment':
+        evaluation['environment'].pop('output_dir', None)
     for key in ('run_name', 'video_dir', 'save_videos', 'resume_path'):
         evaluation.pop(key, None)
     evaluation['reporter'].pop('event_log', None)
@@ -185,6 +187,26 @@ def prepare_resume(source, settings):
             raise ValueError('Frozen simulator config changed')
         from mmengine import Config
         frozen = Config.fromfile(str(snapshot), import_custom_modules=False)
+        current = settings['config'].themis.evaluation
+        previous = frozen.themis.evaluation
+        if previous.environment.type == 'HandsOnEnvironment':
+            requested_output = current.environment.get('output_dir')
+            native_output = previous.environment.get('output_dir')
+            if requested_output and (not native_output
+                                     or Path(requested_output).resolve()
+                                     != Path(native_output).resolve()):
+                raise ValueError('HandsOn resume must reuse the original '
+                                 'native output_dir')
+            # Older journals counted the buffered tail of the final chunk.
+            for pair in bundle['completed']:
+                end = pair['end']
+                native_steps = end.get('info', {}).get('native_steps')
+                if native_steps is not None:
+                    end['steps'] = native_steps
+            if (previous.evaluator == dict(type='SuccessRateEvaluator')
+                    and current.evaluator
+                    == dict(type='HandsOnSuccessRateEvaluator')):
+                previous.evaluator = current.evaluator
         if evaluation_settings(frozen) != evaluation_settings(
                 settings['config']):
             raise ValueError('Resume cannot change evaluation settings')
@@ -208,7 +230,12 @@ def prepare_resume(source, settings):
                 elapsed_execution_s=bundle['elapsed_execution_s']),
             lineage=[*original.get('lineage', []),
                      str(source)])
-        shutil.copyfile(snapshot, output / 'config_snapshot.py')
+        destination = output / 'config_snapshot.py'
+        if previous.environment.type == 'HandsOnEnvironment':
+            frozen.dump(str(destination))
+            manifest['config_sha256'] = file_hash(destination)
+        else:
+            shutil.copyfile(snapshot, destination)
         plan['local']['frozen_config'] = str(output / 'config_snapshot.py')
         recovery.atomic_json(output / 'recovery_manifest.json', manifest)
         recovery.atomic_json(output / 'resume_input.json', bundle)

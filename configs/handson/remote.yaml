@@ -1,0 +1,17 @@
+# Paths are relative to this YAML file; ~ and ${ENV_VAR} are supported.
+version: 1
+simulator:
+  python: ${HANDSON_PYTHON}
+  config: openwam.py
+  gpu_ids: [0]
+  scheduling: dynamic
+  task: t24_place_ball_in_bowl  # Used when neither --smoke nor --full is given.
+  episodes: 1
+  episode_timeout_s: 7200
+  save_videos: false
+model:
+  host: 127.0.0.1
+  port: 15555
+  result_dir: null
+run:
+  output_root: ../../work_dirs/handson

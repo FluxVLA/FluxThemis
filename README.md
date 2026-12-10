@@ -67,6 +67,9 @@ task selection and compatibility notes.
 For RoboLab, see [RoboLab remote evaluation](docs/robolab.md) for the official
 simulator installer and single-environment remote configuration.
 
+See [HandsOn evaluation](docs/handson.md) for Isaac Sim 5.1 setup and
+OpenWAM-E2 benchmark commands.
+
 Each simulator installer installs the FluxThemis package into its target
 environment. A separate core environment is not required for evaluation.
 
