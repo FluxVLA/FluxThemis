@@ -263,14 +263,6 @@ class _EpisodeState:
             if isinstance(self.policy_client.peek_prediction(), PolicyStop):
                 self.actions.clear()
         if not self.actions:
-            context = build_context(
-                self.job.task,
-                self.job.episode_index,
-                self.job.policy_seed,
-                self.info,
-                self.job.episode_id,
-                self.observation,
-                executed_steps=self.steps)
             observation_step = self.steps
             if (self.async_prefetch_actions
                     and self.policy_client.prediction_pending):
@@ -278,6 +270,14 @@ class _EpisodeState:
                 chunk = self.policy_client.take_prediction()
                 self.prefetch_observation_step = None
             else:
+                context = build_context(
+                    self.job.task,
+                    self.job.episode_index,
+                    self.job.policy_seed,
+                    self.info,
+                    self.job.episode_id,
+                    self.observation,
+                    executed_steps=self.steps)
                 chunk = self.policy_client.predict_action(
                     self.observation, context)
             skipped_actions = self.steps - observation_step
@@ -315,8 +315,9 @@ class _EpisodeState:
                 len(actions) if execute_horizon is None else min(
                     len(actions), execute_horizon))
             self.actions.extend(action.copy() for action in actions[:horizon])
-            if self.async_prefetch_actions:
-                self.previous_tail = actions[horizon:].copy()
+            if self.async_blend_steps > 0:
+                self.previous_tail = actions[horizon:horizon +
+                                             self.async_blend_steps].copy()
         return self.actions.popleft()
 
     def advance(self, transition: StepResult, max_episode_steps: int,
