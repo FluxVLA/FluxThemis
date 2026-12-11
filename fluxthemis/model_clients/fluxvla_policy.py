@@ -124,6 +124,12 @@ class FluxVLAPolicyClient(BasePolicyClient):
         self._step = 0
         self._replan_index = 0
 
+    @property
+    def supports_async_prefetch(self) -> bool:
+        # History requires exact replan boundaries; planners also consume
+        # environment feedback as part of their stateful request protocol.
+        return not self._history_enabled and not self.send_policy_context
+
     def setup(self) -> None:
         self.transport.setup()
         stateful = (

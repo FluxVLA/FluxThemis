@@ -15,6 +15,7 @@ from fluxthemis.evaluators.base import BaseEvaluator
 from fluxthemis.reporters.base import BaseEvaluationReporter
 from fluxthemis.structures import EpisodeResult, TaskSpec
 
+from .chunk_alignment import validate_prefetch_options
 from .resume import manifest, read_bundle
 
 
@@ -43,6 +44,9 @@ class EvaluationSettings:
                                          int] = field(default_factory=dict)
     # A recovery bundle contains episode results, not live simulator state.
     resume_path: str | None = None
+    async_prefetch_actions: int = 0
+    async_blend_steps: int = 0
+    async_discrete_indices: Sequence[int] = ()
 
     def __post_init__(self) -> None:
         if isinstance(self.base_seed,
@@ -59,6 +63,12 @@ class EvaluationSettings:
             object.__setattr__(
                 self, 'execute_horizon',
                 _positive_integer(self.execute_horizon, 'execute_horizon'))
+        prefetch, blend, indices = validate_prefetch_options(
+            self.execute_horizon, self.async_prefetch_actions,
+            self.async_blend_steps, self.async_discrete_indices)
+        object.__setattr__(self, 'async_prefetch_actions', prefetch)
+        object.__setattr__(self, 'async_blend_steps', blend)
+        object.__setattr__(self, 'async_discrete_indices', indices)
         object.__setattr__(self, 'task_ids',
                            _normalize_task_ids(self.task_ids))
         if not isinstance(self.stop_on_success, bool):
@@ -336,6 +346,11 @@ def _validate_resume_settings(settings: EvaluationSettings,
     fields = ('base_seed', 'episodes_per_task', 'max_episode_steps',
               'execute_horizon', 'stop_on_success', 'strict_worker_assignment')
     changed = any(getattr(settings, key) != start.get(key) for key in fields)
+    changed = changed or (settings.async_prefetch_actions != start.get(
+        'async_prefetch_actions',
+        0) or settings.async_blend_steps != start.get('async_blend_steps', 0)
+                          or settings.async_discrete_indices != tuple(
+                              start.get('async_discrete_indices', ())))
     counts = {
         task:
         settings.episodes_per_task_overrides.get(task,
@@ -348,6 +363,16 @@ def _validate_resume_settings(settings: EvaluationSettings,
     if changed:
         raise ValueError(
             'Resume task manifest/settings differ from the original run')
+
+
+def _prefetch_report_settings(settings: EvaluationSettings) -> dict:
+    if not settings.async_prefetch_actions:
+        return {}
+    return {
+        'async_prefetch_actions': settings.async_prefetch_actions,
+        'async_blend_steps': settings.async_blend_steps,
+        'async_discrete_indices': list(settings.async_discrete_indices),
+    }
 
 
 def _build_summary(settings: EvaluationSettings, state: _EvaluationState,
@@ -378,6 +403,7 @@ def _build_summary(settings: EvaluationSettings, state: _EvaluationState,
             settings.max_episode_steps,
             'execute_horizon':
             settings.execute_horizon,
+            **_prefetch_report_settings(settings),
             'completed_episodes':
             state.completed_episodes,
         },
@@ -405,6 +431,7 @@ def _build_run_start_event(settings: EvaluationSettings,
         settings.max_episode_steps,
         'execute_horizon':
         settings.execute_horizon,
+        **_prefetch_report_settings(settings),
         'stop_on_success':
         settings.stop_on_success,
         'task_ids': [task.task_id for task in state.selected_tasks],

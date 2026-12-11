@@ -16,6 +16,7 @@ from fluxthemis.engines.utils import (build_environment_from_cfg,
                                       to_jsonable)
 from fluxthemis.environments.base import BaseEnvironment
 from fluxthemis.model_clients.base import BasePolicyClient
+from fluxthemis.model_clients.prefetch import PrefetchPolicyClient
 from fluxthemis.structures import TaskSpec
 
 from ...transports.zmq_protocol import (decode_frame, decode_header,
@@ -182,6 +183,8 @@ class _SimulatorWorker:
             for _ in range(environment.num_envs):
                 client = build_policy_client_from_cfg(
                     evaluation_cfg['policy_client'])
+                if evaluation_cfg.get('async_prefetch_actions', 0):
+                    client = PrefetchPolicyClient(client)
                 policy_clients.append(client)
                 client.setup()
             environment.setup()
@@ -327,6 +330,11 @@ class _SimulatorWorker:
                 assignment=assignment,
                 max_episode_steps=int(evaluation_cfg['max_episode_steps']),
                 execute_horizon=evaluation_cfg.get('execute_horizon'),
+                async_prefetch_actions=evaluation_cfg.get(
+                    'async_prefetch_actions', 0),
+                async_blend_steps=evaluation_cfg.get('async_blend_steps', 0),
+                async_discrete_indices=evaluation_cfg.get(
+                    'async_discrete_indices', ()),
                 stop_on_success=bool(
                     evaluation_cfg.get('stop_on_success', True)),
                 on_episode_started=report_episode_start,

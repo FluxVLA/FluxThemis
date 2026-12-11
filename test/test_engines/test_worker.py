@@ -523,7 +523,8 @@ def test_launcher_passes_only_restart_boolean(monkeypatch, limit, expected):
     assert 'restart_limit' not in supervisor.call_args.kwargs
 
 
-@pytest.mark.parametrize('failure', ['initialization', 'idle', 'episode'])
+@pytest.mark.parametrize('failure',
+                         ['initialization', 'idle', 'episode', 'prefetch'])
 def test_real_launcher_coordinator_and_worker_exit_bounded(
         monkeypatch, tmp_path, failure):
     import multiprocessing
@@ -548,6 +549,17 @@ def test_real_launcher_coordinator_and_worker_exit_bounded(
     monkeypatch.setattr(config_module, 'build_evaluation_reporter_from_cfg',
                         lambda _: Reporter())
     environment = MockEnvironment(tasks=['A'], success_after=2)
+    if failure == 'prefetch':
+        import time
+
+        class BlockedPrefetchPolicy(MockPolicyClient):
+
+            def predict_action(self, observation, context):
+                if self.call_count == 1:
+                    time.sleep(30)
+                return super().predict_action(observation, context)
+
+        environment.success_after = 100
     if failure == 'initialization':
 
         def broken_setup():
@@ -556,8 +568,11 @@ def test_real_launcher_coordinator_and_worker_exit_bounded(
         environment.setup = broken_setup
     monkeypatch.setattr(worker, 'build_environment_from_cfg',
                         lambda _: environment)
-    monkeypatch.setattr(worker, 'build_policy_client_from_cfg',
-                        lambda _: MockPolicyClient(action_dim=8, chunk_size=1))
+    monkeypatch.setattr(
+        worker, 'build_policy_client_from_cfg', lambda _:
+        (BlockedPrefetchPolicy(action_dim=8, chunk_size=12)
+         if failure == 'prefetch' else MockPolicyClient(
+             action_dim=8, chunk_size=1)))
     if failure == 'idle':
 
         def broken_receive(self, socket):
@@ -573,12 +588,16 @@ def test_real_launcher_coordinator_and_worker_exit_bounded(
         monkeypatch.setattr(worker._SimulatorWorker, '_execute_assignment',
                             broken_execute)
     config = tmp_path / 'config.py'
-    config.write_text('themis=dict(transport=dict(), evaluation=dict(\n'
-                      'environment=dict(type="MockEnvironment"),\n'
-                      'policy_client=dict(type="MockPolicyClient"),\n'
-                      'reporter=dict(type="MockEvaluationReporter"),\n'
-                      'evaluator=dict(type="SuccessRateEvaluator"),\n'
-                      'episodes_per_task=1, max_episode_steps=3))\n')
+    prefetch_options = ('execute_horizon=6, async_prefetch_actions=2, '
+                        if failure == 'prefetch' else '')
+    max_steps = 14 if failure == 'prefetch' else 3
+    config.write_text(
+        'themis=dict(transport=dict(), evaluation=dict(\n'
+        'environment=dict(type="MockEnvironment"),\n'
+        'policy_client=dict(type="MockPolicyClient"),\n'
+        'reporter=dict(type="MockEvaluationReporter"),\n'
+        'evaluator=dict(type="SuccessRateEvaluator"),\n' + prefetch_options +
+        f'episodes_per_task=1, max_episode_steps={max_steps}))\n')
     with socket.socket() as sock:
         sock.bind(('127.0.0.1', 0))
         endpoint = f'tcp://127.0.0.1:{sock.getsockname()[1]}'
